@@ -1,10 +1,15 @@
 """
 tools.py —— 工具箱：Agent 的全部工具都在这里
 
-目前有 3 个工具：
+目前有 4 个工具：
     1. search          —— 联网搜索（查资料用）
     2. read_local_file —— 读取本地文件（.txt / .md 等，问本地文档内容时用）
     3. get_weather     —— 查询天气（问某个城市的天气时用）
+    4. save_note       —— 保存笔记到本地文件（高风险：会写硬盘，调用前必须人工批准）
+
+安全规则（read_local_file 和 save_note 都遵守）：
+    只允许访问「项目目录及其子目录」下的 .txt / .md 文件；
+    ../ 路径穿越、绝对路径乱指、.env 等隐藏/敏感文件，一律拒绝并返回明确错误。
 
 搜索策略（三层保险，谁先用谁，前面的失败自动换下一个）：
     第 1 层：ddgs 库（它就是 duckduckgo_search 改名后的新库）调 DuckDuckGo。
@@ -18,6 +23,7 @@ tools.py —— 工具箱：Agent 的全部工具都在这里
 
 import base64  # 标准库：解码 Bing 跳转链接里藏着的真实网址
 import html    # 标准库：还原网页里的 &amp; 这类 HTML 特殊字符
+import os      # 标准库：路径拼接、判断文件是否存在（文件读写工具用它做安全检查）
 import re      # 标准库：正则表达式，用来从网页里提取搜索结果
 import urllib.parse    # 标准库：给搜索词做 URL 编码
 import urllib.request  # 标准库：发送 HTTP 请求
@@ -186,29 +192,72 @@ def search(query, max_results=3):
     return "搜索出错了：所有搜索方式都失败了，请换一个关键词再试。"
 
 
+# ---------- 文件工具的安全检查（read_local_file 和 save_note 共用） ----------
+
+# 项目根目录 = tools.py 所在的文件夹。文件读写只允许发生在这个目录范围内
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def _safe_project_path(filepath, allowed_exts):
+    """安全检查：把文件路径限制在项目目录内，且扩展名必须在白名单里。
+
+    参数：
+        filepath       模型给的文件路径（可能是相对路径、绝对路径，甚至带 ../）
+        allowed_exts   允许的扩展名元组，比如 (".txt", ".md")
+
+    返回：
+        检查通过 -> (绝对路径, None)
+        检查不通过 -> (None, 明确的错误提示)
+    """
+    # 1. 统一转成绝对路径：相对路径按项目根目录解析，"..\"这类写法会被规范化处理
+    path = os.path.abspath(os.path.join(PROJECT_ROOT, filepath))
+    root = os.path.normcase(PROJECT_ROOT)   # normcase：Windows 下路径不分大小写，统一转小写再比
+    norm = os.path.normcase(path)
+
+    # 2. 防路径穿越：规范化后的路径必须还在项目目录里面（挡住 ../ 和绝对路径乱指）
+    if norm != root and not norm.startswith(root + os.sep):
+        return None, f"路径「{filepath}」超出了项目目录范围，只能访问项目目录内的文件。"
+
+    # 3. 防敏感文件：文件名以 . 开头的是隐藏文件（如 .env 里存着 API 密钥），一律禁止
+    filename = os.path.basename(norm)
+    if filename.startswith("."):
+        return None, f"「{filepath}」是隐藏/敏感文件（比如 .env），禁止访问。"
+
+    # 4. 扩展名白名单：只放行指定类型
+    if not filename.endswith(tuple(allowed_exts)):
+        return None, f"只允许访问 {' / '.join(allowed_exts)} 文件，「{filepath}」不在允许范围内。"
+
+    return path, None
+
+
 # ---------- 工具 2：读取本地文件 ----------
 
 def read_local_file(filepath, max_chars=2000):
-    """读取本地文件工具（.txt / .md 等纯文本文件）。
+    """读取本地文件工具（.txt / .md 等纯文本文件，仅限项目目录内）。
 
     参数：
         filepath   文件路径（来自模型输出的 Action Input）
         max_chars  最多返回前多少个字，默认 2000
 
     返回：
-        文件内容的字符串。出错时（比如文件不存在）不抛异常，
+        文件内容的字符串。出错时（文件不存在、越权访问等）不抛异常，
         而是把错误说明当结果返回，这样模型能"看到"失败原因，下一轮可以纠正。
     """
+    # 先过安全检查：项目目录内 + 只许 .txt / .md + 禁止隐藏文件
+    path, err = _safe_project_path(filepath, (".txt", ".md"))
+    if err:
+        return f"读取失败：{err}"
+
     try:
         # 大多数文本文件都是 utf-8 编码，先按它读
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             content = f.read()
     except FileNotFoundError:
         return f"读取失败：找不到文件「{filepath}」，请确认路径是否正确。"
     except UnicodeDecodeError:
         # 有些中文文件是 GBK 编码，按 utf-8 读会报错，这里换 GBK 再试一次
         try:
-            with open(filepath, "r", encoding="gbk") as f:
+            with open(path, "r", encoding="gbk") as f:
                 content = f.read()
         except Exception as e:
             return f"读取失败：文件打不开（{e}）"
@@ -250,3 +299,40 @@ def get_weather(city):
             f"天气查询失败：{e}（可能是网络问题，或者城市名不认识，"
             "可以试试改用英文/拼音城市名再查一次）"
         )
+
+
+# ---------- 工具 4：保存笔记（高风险，需要人工批准后才执行） ----------
+
+def save_note(filename, content):
+    """保存笔记工具：把内容写入项目目录下的 .md / .txt 文件。
+
+    这是"高风险"工具——它会真的往硬盘写东西，所以 Agent 调用它之前，
+    必须先经过人工批准（命令行里按 y 确认；网页版点"批准执行"按钮）。
+
+    参数：
+        filename  笔记文件名（如 "读书笔记.md"，只能是项目目录内的 .md / .txt）
+        content   要写入的完整内容
+
+    返回：
+        成功/失败的说明文字。出错不抛异常，把原因当结果返回给模型。
+    """
+    # 和读取文件一样的安全检查：项目目录内 + 只许 .md / .txt + 禁止隐藏文件
+    path, err = _safe_project_path(filename, (".md", ".txt"))
+    if err:
+        return f"保存失败：{err}"
+
+    try:
+        # 如果路径里带了子目录（如 "notes/xx.md"），子目录不存在就自动创建
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+
+        existed = os.path.exists(path)  # 记录是新建还是覆盖，写入后告诉模型
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        preview = content[:80] + ("……" if len(content) > 80 else "")
+        action = "覆盖了原文件" if existed else "新建了文件"
+        return f"已成功写入「{filename}」（{action}，共 {len(content)} 字）。开头内容：{preview}"
+    except Exception as e:
+        return f"保存失败：{e}"

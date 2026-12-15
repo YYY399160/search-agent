@@ -1,55 +1,62 @@
-# 多步骤资料搜索整理助手
+# ReAct 智能助手
 
-这是一个基于ReAct模式的AI Agent。无需复杂的框架，纯Python实现核心循环。
+一个从零手写的 ReAct（Reasoning + Acting，推理 + 行动）Agent，不依赖 LangChain 等框架。
+支持聊天式网页界面、会话持久化、文件读写安全白名单、高风险工具人工审批。
 
-# 它能做什么？
+底层模型：智谱 glm-4-flash（免费）。代码结构刻意保持简单，适合学习 ReAct 原理。
 
-当你输入一个主题，Agent会自主判断调用哪个工具：
+## 功能一览
 
-'search':联网搜索资料
+| 功能 | 说明 |
+|---|---|
+| 🔍 联网搜索 | DDG → 360 → Bing 三层回退，国内网络可用 |
+| 📄 读本地文件 | 只允许读**项目目录内**的 `.txt` / `.md` 文件 |
+| 🌤️ 查天气 | 调用免费接口 wttr.in，无需 API Key |
+| 📝 保存笔记 | ⚠️ 高风险工具：写入前必须**人工批准**（网页点按钮 / 命令行按 y） |
+| 💬 聊天界面 | Streamlit 实现，支持连续追问（自动携带最近两轮上下文） |
+| 💾 会话持久化 | 聊天记录存进本地 `chat_history.db`（SQLite），重启网页自动恢复最近 20 条 |
+| 🔐 文件安全 | 路径穿越（`../`）、绝对路径越界、`.env` 等隐藏文件一律拦截 |
 
-'read_local_file':读取本地文件
+## 快速开始
 
-'get_weather':查询城市天气
+```bash
+# 1. 安装依赖
+pip install -r requirements.txt
 
-最终将搜集到的信息整理成结构化的Markdown大纲和对比表格，并保存为'report.md'
+# 2. 配置密钥：在项目目录创建 .env 文件，写入两行
+#    ANTHROPIC_API_KEY=你的智谱API密钥
+#    ANTHROPIC_BASE_URL=https://open.bigmodel.cn/api/paas/v4
 
+# 3a. 启动网页版（推荐）
+streamlit run app.py
 
-# 技术栈
+# 3b. 或使用命令行版
+python main.py
+```
 
-大模型大脑：智谱GLM-4（通过Anthropic SDK接入）
+## 使用示例
 
-搜索工具：DuckDuckGo Search
+- 「北京今天天气怎么样？」 → 自动选 `get_weather`
+- 「帮我搜集一下人工智能的最新资讯」 → 自动选 `search`
+- 「report.md 里写了什么？」 → 自动选 `read_local_file`
+- 「把‘今天天气不错’保存成笔记」 → 自动选 `save_note` → 弹出审批卡片，批准后才写入
 
-天气工具：wttr.in免费接口
+## 项目结构
 
-网页界面：Streamlit
+```
+├── main.py       命令行版入口
+├── app.py        网页版入口（Streamlit 聊天界面）
+├── agent.py      ReAct 核心循环：调用模型 / 解析 Action / 分发工具 / 人工审批
+├── tools.py      四个工具的实现 + 文件读写安全白名单
+├── storage.py    会话持久化（sqlite3）
+├── requirements.txt
+└── chat_history.db  运行后自动生成（聊天记录数据库）
+```
 
-核心逻辑：纯手写ReAct循环(Thought->Action->Observation)
+## 安全设计
 
-# 如何运行命令行版？
-
-1. 克隆仓库并安装依赖：
-
-    `pip install -r requirements.txt`
-
-3. 在根目录创建 `.env` 文件，填入你的 API Key：
-
-   `ANTHROPIC_API_KEY=你的_API_Key`
-
-5. 运行：
-
-   `python main.py`
-
-#如何运行网页版？
-
-1.安装Streamlit:
-
-'pip install streamlit'
-
-2.启动网页应用：
-
-'streamlit run app.py'
-
-3.浏览器打开'http://localhost:8501' 即可使用
-
+- **文件读写白名单**：`tools.py` 的 `_safe_project_path` 统一检查——只能在项目目录内、
+  只能 `.txt` / `.md`、文件名以 `.` 开头的隐藏文件（如 `.env`）禁止访问。
+- **高风险操作审批**：写文件（`save_note`）不会直接执行。命令行版在终端按 y/N 确认；
+  网页版暂停 Agent 流程、弹出「批准执行 / 拒绝」卡片，选择结果作为 Observation
+  返回给模型继续运行（见 `agent.py` 的 `ApprovalNeeded` 异常与 `resume` 模式）。

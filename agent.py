@@ -19,7 +19,7 @@ import os
 import anthropic
 from dotenv import load_dotenv
 
-from tools import search, read_local_file, get_weather  # tools.py 里的三个工具
+from tools import search, read_local_file, get_weather, save_note  # tools.py 里的四个工具
 
 # ---------------- 基础配置 ----------------
 load_dotenv()  # 读取 .env 文件，把里面的键值对加载成环境变量
@@ -35,23 +35,29 @@ client = anthropic.Anthropic(
 )
 
 # ---------------- 提示词：告诉模型"游戏规则" ----------------
-SYSTEM_REACT = """你是一个智能助手，可以使用三个工具来完成任务。请根据用户的问题自主判断该用哪个工具：
+SYSTEM_REACT = """你是一个智能助手，可以使用四个工具来完成任务。请根据用户的问题自主判断该用哪个工具：
 
 1. search —— 联网搜索。当需要查网上的资料、新闻、百科、最新信息时使用。
    Action Input 填搜索关键词，例如：人工智能 发展现状
 2. read_local_file —— 读取本地文件。当用户问到某个本地文档（.txt / .md 等纯文本文件）的内容时使用。
+   只允许读取项目目录内的 .txt / .md 文件，其他路径会被安全机制拒绝。
    Action Input 填文件路径，例如：notes.md
 3. get_weather —— 查询天气。当用户问某个城市/地区的天气时使用。
    Action Input 填城市名，例如：北京 或 Beijing
+4. save_note —— 保存笔记。当用户让你把某段内容记录、保存成文件时使用。这是高风险操作，
+   写入前需要人工批准；如果被拒绝，不要反复重试。
+   Action Input 格式：文件名 | 内容（写在一行里，内容中换行的地方用 \\n 两个字符代替）
+   例如：读书笔记.md | ReAct 要点\\n1. 先思考\\n2. 再行动
 
 每次回复都必须严格按以下格式输出（三行缺一不可）：
 Thought: 简短思考——用户的问题该用哪个工具？目前掌握了什么？还缺什么？
-Action: 工具名（只能是 search、read_local_file、get_weather 之一）
+Action: 工具名（只能是 search、read_local_file、get_weather、save_note 之一）
 Action Input: 该工具需要的参数（写法见上面每个工具的说明）
 
 注意：
 1. 一次只调用一个工具，参数必须写在 Action Input 这一行里。
-2. 选工具的判断标准：查网上的资料用 search；问本地文档内容用 read_local_file；问天气用 get_weather。
+2. 选工具的判断标准：查网上的资料用 search；问本地文档内容用 read_local_file；
+   问天气用 get_weather；要保存笔记文件用 save_note。
 3. 工具结果会以 "Observation:" 开头返回给你，收到后请基于它继续按上面的格式思考下一步。
 4. 你总共最多只能调用 3 次工具。
 5. 当你判断信息已经足够、不再需要任何工具时，输出：Action: finish（Action Input 填 -）。"""
@@ -119,7 +125,36 @@ def parse_action(text):
     return action, action_input
 
 
-def run_agent(topic, on_step=None, history=None):
+class ApprovalNeeded(Exception):
+    """网页版专用异常：模型想执行高风险工具（写文件），流程需要暂停，
+    等用户在网页上点「批准执行 / 拒绝」。异常对象里带着恢复流程所需的全部信息。
+
+    用"异常"来传达暂停信号是刻意的：这样 run_agent 的循环代码完全不用关心
+    网页交互的细节，谁调用它谁负责接住这个异常、展示审批界面、再决定怎么继续。
+    """
+
+    def __init__(self, messages, filename, content):
+        self.messages = messages      # 暂停那一刻的对话记录（恢复时要接着用）
+        self.filename = filename      # 模型想写入的文件名
+        self.content = content        # 模型想写入的内容
+        super().__init__(f"等待人工审批：模型请求写入文件「{filename}」")
+
+
+def _cli_approval(filename, content, messages):
+    """命令行版的人工审批：在终端里打印待写入内容，让用户按 y / 其他键决定。
+
+    参数 messages 是统一签名要求的（见 run_agent 里 ask_approval 的调用处），
+    命令行版用不到它，所以这里不使用。
+    """
+    print(f"\n[需要人工审批] 模型想把下面的内容写入文件「{filename}」：")
+    print("-" * 40)
+    print(content[:800] + ("……（内容过长已截断显示）" if len(content) > 800 else ""))
+    print("-" * 40)
+    answer = input("批准写入吗？输入 y 批准，其他任意内容拒绝：").strip().lower()
+    return answer == "y"
+
+
+def run_agent(topic=None, on_step=None, history=None, ask_approval=None, resume=None):
     """针对一个主题运行完整的 ReAct 流程，返回最终整理好的 Markdown 报告。
 
     参数 on_step（可选）：一个"过程播报"函数。Agent 每走一步就调用它一次，
@@ -131,6 +166,15 @@ def run_agent(topic, on_step=None, history=None):
         [{"role": "user", "content": "之前的问题"}, {"role": "assistant", "content": "之前的回答"}]
         网页聊天模式下把最近几轮问答传进来，模型就能看懂"追问"（比如先问北京天气，
         再问"那上海呢？"）。不传（默认 None）就当作全新任务。
+
+    参数 ask_approval（可选）：高风险工具（save_note 写文件）的人工审批函数，
+        调用方式 ask_approval(filename, content, messages)，返回 True=批准 False=拒绝。
+        不传（默认 None）就用命令行终端确认（_cli_approval）。
+        网页版传进来的是一个"抛出 ApprovalNeeded 异常"的函数，让流程暂停等用户点按钮。
+
+    参数 resume（可选）：恢复模式。网页版审批结束后，从这里继续跑：
+        resume = {"messages": 暂停时的对话记录, "observation": 审批结果文字}
+        Agent 会把审批结果当作 Observation 接回对话，继续后面的循环。
 
     - on_step 不传：按老样子 print 到命令行，main.py 就是这种用法
     - on_step 传函数：过程交给它处理，app.py 网页版用它把每一步画到网页上
@@ -153,16 +197,28 @@ def run_agent(topic, on_step=None, history=None):
         else:
             on_step(kind, text)
 
-    # 有历史记录 -> 是聊天里的追问，问题直接用原话；
-    # 没有历史 -> 全新研究任务，给话题套一层"研究"的说法（命令行 main.py 走这条路）
-    if history is None:
-        topic = f"我想深入研究这个主题：{topic}"
+    # ---- 对话历史的准备：两种启动方式 ----
+    if resume is not None:
+        # 恢复模式：人工审批后接着跑。把审批结果当作 Observation 接回对话，
+        # 然后直接进入循环——循环第一轮就会让模型基于这条 Observation 继续思考
+        messages = list(resume["messages"])
+        messages.append({"role": "user", "content": f"Observation:\n{resume['observation']}"})
+    else:
+        # 全新/追问模式
+        # 有历史记录 -> 是聊天里的追问，问题直接用原话；
+        # 没有历史 -> 全新研究任务，给话题套一层"研究"的说法（命令行 main.py 走这条路）
+        if history is None:
+            topic = f"我想深入研究这个主题：{topic}"
 
-    # 注意 list(history) 是复制一份：Agent 中途往 messages 里追加内容时，
-    # 不会改到调用方（app.py）存在 session_state 里的聊天记录
-    messages = list(history) if history else []
-    # 对话历史的起点 = 之前的聊天记录（如果有）+ 用户本次的新消息
-    messages.append({"role": "user", "content": topic})
+        # 注意 list(history) 是复制一份：Agent 中途往 messages 里追加内容时，
+        # 不会改到调用方（app.py）存在 session_state 里的聊天记录
+        messages = list(history) if history else []
+        # 对话历史的起点 = 之前的聊天记录（如果有）+ 用户本次的新消息
+        messages.append({"role": "user", "content": topic})
+
+    # 没有指定审批函数 -> 命令行模式：在终端里问用户"批不批准"
+    if ask_approval is None:
+        ask_approval = _cli_approval
 
     # ========== 第一阶段：ReAct 循环（最多 MAX_STEPS 轮） ==========
     for step in range(1, MAX_STEPS + 1):
@@ -189,7 +245,12 @@ def run_agent(topic, on_step=None, history=None):
             emit("note", "模型认为信息已经够了，提前进入整理阶段。")
             break
 
-        # 4. 按工具名分发：模型选了哪个工具，就执行哪个（这就是 ReAct 里的 "Act"）
+        # 4. 先把"模型说的话"记进对话历史，再执行工具。
+        #    顺序很重要：如果执行工具时触发人工审批暂停，恢复时的上下文才是完整的
+        #    （模型说了什么 + Observation 是什么，都接得上）
+        messages.append({"role": "assistant", "content": text})
+
+        # 5. 按工具名分发：模型选了哪个工具，就执行哪个（这就是 ReAct 里的 "Act"）
         emit("tool", f'{tool_name}("{action_input}") 执行中……')
 
         if tool_name == "search":
@@ -198,18 +259,37 @@ def run_agent(topic, on_step=None, history=None):
             observation = read_local_file(action_input)
         elif tool_name == "get_weather":
             observation = get_weather(action_input)
+        elif tool_name == "save_note":
+            # 高风险工具：写入前必须人工批准（网页版在这里暂停等用户点按钮，
+            # 命令行版在终端里问一次 y/n）。审批函数返回 False 就把拒绝当 Observation
+            # Action Input 的约定格式：文件名 | 内容（写在一行，换行处用字符 \n 代替）
+            if "|" not in action_input:
+                observation = (
+                    "save_note 的参数格式不对。正确格式：文件名 | 内容"
+                    "（用竖线 | 分隔，内容里的换行用 \\n 两个字符代替），请修正后重试。"
+                )
+            else:
+                filename, note_content = action_input.split("|", 1)
+                filename = filename.strip()
+                note_content = note_content.strip().replace("\\n", "\n")
+                if not note_content:
+                    observation = "save_note 失败：笔记内容是空的，请提供要保存的内容。"
+                elif not ask_approval(filename, note_content, messages):
+                    observation = "用户拒绝了这个写入操作。不要再尝试写入，基于已有资料完成任务即可。"
+                else:
+                    observation = save_note(filename, note_content)
         else:
             # 模型报了一个不存在的工具名 -> 把正确选项告诉它，下一轮它会自己纠正
             observation = (
                 f"没有名为「{action}」的工具。"
-                "可用工具只有：search（联网搜索）、read_local_file（读本地文件）、get_weather（查天气）。"
+                "可用工具只有：search（联网搜索）、read_local_file（读本地文件）、"
+                "get_weather（查天气）、save_note（保存笔记）。"
             )
 
         emit("observation", observation)
 
-        # 5. 把"模型说的话"和"工具返回的结果"追加进对话历史，
+        # 6. 把"工具返回的结果"追加进对话历史，
         #    这样下一轮调用模型时，它能看到之前的全部过程（这就是 "Observation"）
-        messages.append({"role": "assistant", "content": text})
         messages.append({"role": "user", "content": f"Observation:\n{observation}"})
 
     # ========== 第二阶段：最终整理 ==========
