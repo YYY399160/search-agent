@@ -31,7 +31,7 @@
 
 1. 克隆仓库并安装依赖：
 
-    `pip install anthropic duckduckgo-search requests python-dotenv`
+    `pip install -r requirements.txt`
 
 3. 在根目录创建 `.env` 文件，填入你的 API Key：
 
