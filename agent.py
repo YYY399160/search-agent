@@ -19,14 +19,14 @@ import os
 import anthropic
 from dotenv import load_dotenv
 
-from tools import search  # 我们自己写的搜索工具，实现在 tools.py 里
+from tools import search, read_local_file, get_weather  # tools.py 里的三个工具
 
 # ---------------- 基础配置 ----------------
 load_dotenv()  # 读取 .env 文件，把里面的键值对加载成环境变量
 
 MODEL = "glm-4-flash"  # 智谱的免费模型，不需要余额就能调用。
 # 如果你的智谱账户充值了，可以改成 "glm-4"（效果更好）或 "glm-3-turbo"。
-MAX_STEPS = 3     # 最多循环几轮（每轮 = 思考一次 + 搜索一次）
+MAX_STEPS = 3     # 最多循环几轮（每轮 = 思考一次 + 调用一次工具）
 MAX_TOKENS = 4000  # 限制模型单次回复的最大长度
 
 client = anthropic.Anthropic(
@@ -35,21 +35,26 @@ client = anthropic.Anthropic(
 )
 
 # ---------------- 提示词：告诉模型"游戏规则" ----------------
-SYSTEM_REACT = """你是一个资料搜集助手。你的任务是：针对用户给定的主题，使用搜索工具收集资料。
+SYSTEM_REACT = """你是一个智能助手，可以使用三个工具来完成任务。请根据用户的问题自主判断该用哪个工具：
 
-你只有一个可用工具：
-- search：联网搜索。输入一个搜索关键词，返回前 3 条结果的标题、链接和摘要。
+1. search —— 联网搜索。当需要查网上的资料、新闻、百科、最新信息时使用。
+   Action Input 填搜索关键词，例如：人工智能 发展现状
+2. read_local_file —— 读取本地文件。当用户问到某个本地文档（.txt / .md 等纯文本文件）的内容时使用。
+   Action Input 填文件路径，例如：notes.md
+3. get_weather —— 查询天气。当用户问某个城市/地区的天气时使用。
+   Action Input 填城市名，例如：北京 或 Beijing
 
 每次回复都必须严格按以下格式输出（三行缺一不可）：
-Thought: 简短思考——目前已经掌握了什么信息？还缺什么？下一步该搜什么？
-Action: search
-Action Input: 本次搜索使用的关键词
+Thought: 简短思考——用户的问题该用哪个工具？目前掌握了什么？还缺什么？
+Action: 工具名（只能是 search、read_local_file、get_weather 之一）
+Action Input: 该工具需要的参数（写法见上面每个工具的说明）
 
 注意：
-1. Action Input 是给搜索引擎的关键词，要具体明确。
-2. 每次搜索换一个不同的角度（比如：基本概念、发展现状、优缺点对比、实际应用），不要重复之前的搜索词。
-3. 搜索结果会以 "Observation:" 开头返回给你，收到后请基于它继续按上面的格式思考下一步。
-4. 你总共最多只能搜索 3 次。"""
+1. 一次只调用一个工具，参数必须写在 Action Input 这一行里。
+2. 选工具的判断标准：查网上的资料用 search；问本地文档内容用 read_local_file；问天气用 get_weather。
+3. 工具结果会以 "Observation:" 开头返回给你，收到后请基于它继续按上面的格式思考下一步。
+4. 你总共最多只能调用 3 次工具。
+5. 当你判断信息已经足够、不再需要任何工具时，输出：Action: finish（Action Input 填 -）。"""
 
 SYSTEM_REPORT = "你是一个资料整理助手，擅长把零散的搜索资料整理成结构清晰的 Markdown 文档。"
 
@@ -63,7 +68,7 @@ FINISH_PROMPT = """【整理指令】资料搜集阶段结束，不要再输出 
 # 二、对比表格
 用 Markdown 表格，围绕这个主题选 3~5 个关键维度进行对比（例如不同方案/类型/工具之间的异同与优缺点）。
 
-要求：只依据搜索到的资料，条理清晰，直接输出 Markdown 内容。"""
+要求：只依据工具返回的资料，条理清晰，直接输出 Markdown 内容。"""
 
 
 # ---------------- 三个核心函数 ----------------
@@ -104,31 +109,80 @@ def parse_action(text):
     return action, action_input
 
 
-def run_agent(topic):
-    """针对一个主题运行完整的 ReAct 流程，返回最终整理好的 Markdown 报告。"""
+def run_agent(topic, on_step=None):
+    """针对一个主题运行完整的 ReAct 流程，返回最终整理好的 Markdown 报告。
+
+    参数 on_step（可选）：一个"过程播报"函数。Agent 每走一步就调用它一次，
+        调用方式是 on_step(kind, text)：
+        kind 取值有 round（第几轮）/ thought（模型思考）/ tool（执行工具）/
+        observation（工具结果）/ note（提示）。
+
+    - 不传（默认 None）：按老样子 print 到命令行，main.py 就是这种用法
+    - 传一个函数：过程交给这个函数处理，app.py 网页版用它把每一步画到网页上
+    这样 Agent 的核心逻辑只写一份，命令行和网页两种界面可以共用。
+    """
+
+    def emit(kind, text):
+        """把一步过程发出去：传了回调就走回调（网页版），没传就 print（命令行版）。"""
+        if on_step is None:
+            if kind == "round":
+                print(f"\n{'=' * 15} {text} {'=' * 15}")
+            elif kind == "thought":
+                print(f"\n[模型思考]\n{text}")
+            elif kind == "tool":
+                print(f"\n[执行工具] {text}")
+            elif kind == "observation":
+                print(f"\n[工具结果]\n{text}")
+            else:  # note
+                print(f"\n[提示] {text}")
+        else:
+            on_step(kind, text)
+
     # 对话历史的起点：用户想研究的主题
     messages = [{"role": "user", "content": f"我想深入研究这个主题：{topic}"}]
 
-    # ========== 第一阶段：ReAct 搜索循环（最多 MAX_STEPS 轮） ==========
+    # ========== 第一阶段：ReAct 循环（最多 MAX_STEPS 轮） ==========
     for step in range(1, MAX_STEPS + 1):
-        print(f"\n{'=' * 15} 第 {step} / {MAX_STEPS} 轮 {'=' * 15}")
+        emit("round", f"第 {step} / {MAX_STEPS} 轮")
 
         # 1. 让模型思考：它会输出 Thought / Action / Action Input
         text = call_model(messages, SYSTEM_REACT)
-        print(f"\n[模型思考]\n{text}")
+        emit("thought", text)
 
         # 2. 从模型回复里解析出工具名和搜索词
         action, action_input = parse_action(text)
 
-        # 3. 模型没有按格式发出搜索指令 -> 认为它觉得信息够了，提前进入整理阶段
-        if action is None or action.lower() != "search" or not action_input:
-            print("\n[提示] 模型本轮没有发出搜索指令，提前进入整理阶段。")
+        # 3. 模型没有按格式发出工具指令 -> 认为它觉得信息够了，提前进入整理阶段
+        if action is None:
+            emit("note", "模型本轮没有发出工具指令，提前进入整理阶段。")
             break
 
-        # 4. 真正执行搜索工具（这就是 ReAct 里的 "Act"）
-        print(f"\n[执行工具] search(\"{action_input}\") 搜索中……")
-        observation = search(action_input)
-        print(f"\n[搜索结果]\n{observation}")
+        # 工具名统一转成小写再比较，防止模型写出 "Search"、"GET_WEATHER" 这种大小写不一样的写法
+        tool_name = action.strip().lower()
+
+        # glm-4-flash 这类小模型表达"我做完了"的方式五花八门（null / None / 无 / finish……），
+        # 全部归为一类：当作"信息够了"，提前进入整理阶段
+        if tool_name in ("", "null", "none", "无", "finish", "done", "结束", "完成") or not action_input:
+            emit("note", "模型认为信息已经够了，提前进入整理阶段。")
+            break
+
+        # 4. 按工具名分发：模型选了哪个工具，就执行哪个（这就是 ReAct 里的 "Act"）
+        emit("tool", f'{tool_name}("{action_input}") 执行中……')
+
+        if tool_name == "search":
+            observation = search(action_input)
+        elif tool_name == "read_local_file":
+            observation = read_local_file(action_input)
+        elif tool_name == "get_weather":
+            observation = get_weather(action_input)
+        else:
+            # 模型报了一个不存在的工具名 -> 把正确选项告诉它，下一轮它会自己纠正
+            observation = (
+                f"没有名为「{action}」的工具。"
+                "可用工具只有：search（联网搜索）、read_local_file（读本地文件）、get_weather（查天气）。"
+            )
+
+        emit("observation", observation)
 
         # 5. 把"模型说的话"和"工具返回的结果"追加进对话历史，
         #    这样下一轮调用模型时，它能看到之前的全部过程（这就是 "Observation"）
@@ -141,6 +195,6 @@ def run_agent(topic):
     # 我们把"整理指令"直接追加到最后那条 user 消息的末尾。
     messages[-1]["content"] += "\n\n" + FINISH_PROMPT
 
-    print(f"\n{'=' * 15} 最终整理 {'=' * 15}")
+    emit("round", "最终整理")
     report = call_model(messages, SYSTEM_REPORT)
     return report

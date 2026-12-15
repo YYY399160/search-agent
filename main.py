@@ -4,7 +4,14 @@ main.py —— 程序入口：接收用户输入 -> 运行 Agent -> 打印并保
 运行方式：在命令行里执行  python main.py
 """
 
+import sys
+
 from agent import run_agent
+
+# 安全措施：把打印输出的编码固定成 utf-8，遇到打不出的字符（比如天气里的 emoji 图标）
+# 就替换掉而不是报错崩溃。不加这两行的话，Windows 中文终端（GBK 编码）可能直接崩掉。
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 def main():

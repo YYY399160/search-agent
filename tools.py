@@ -1,5 +1,10 @@
 """
-tools.py —— 工具箱：目前只有一个 search（联网搜索）工具
+tools.py —— 工具箱：Agent 的全部工具都在这里
+
+目前有 3 个工具：
+    1. search          —— 联网搜索（查资料用）
+    2. read_local_file —— 读取本地文件（.txt / .md 等，问本地文档内容时用）
+    3. get_weather     —— 查询天气（问某个城市的天气时用）
 
 搜索策略（三层保险，谁先用谁，前面的失败自动换下一个）：
     第 1 层：ddgs 库（它就是 duckduckgo_search 改名后的新库）调 DuckDuckGo。
@@ -16,6 +21,8 @@ import html    # 标准库：还原网页里的 &amp; 这类 HTML 特殊字符
 import re      # 标准库：正则表达式，用来从网页里提取搜索结果
 import urllib.parse    # 标准库：给搜索词做 URL 编码
 import urllib.request  # 标准库：发送 HTTP 请求
+
+import requests  # 第三方库：更方便地发 HTTP 请求（get_weather 工具用它）
 
 try:
     from ddgs import DDGS                 # 新名字（推荐安装这个）
@@ -177,3 +184,69 @@ def search(query, max_results=3):
         if results:
             return _format_results(results)
     return "搜索出错了：所有搜索方式都失败了，请换一个关键词再试。"
+
+
+# ---------- 工具 2：读取本地文件 ----------
+
+def read_local_file(filepath, max_chars=2000):
+    """读取本地文件工具（.txt / .md 等纯文本文件）。
+
+    参数：
+        filepath   文件路径（来自模型输出的 Action Input）
+        max_chars  最多返回前多少个字，默认 2000
+
+    返回：
+        文件内容的字符串。出错时（比如文件不存在）不抛异常，
+        而是把错误说明当结果返回，这样模型能"看到"失败原因，下一轮可以纠正。
+    """
+    try:
+        # 大多数文本文件都是 utf-8 编码，先按它读
+        with open(filepath, "r", encoding="utf-8") as f:
+            content = f.read()
+    except FileNotFoundError:
+        return f"读取失败：找不到文件「{filepath}」，请确认路径是否正确。"
+    except UnicodeDecodeError:
+        # 有些中文文件是 GBK 编码，按 utf-8 读会报错，这里换 GBK 再试一次
+        try:
+            with open(filepath, "r", encoding="gbk") as f:
+                content = f.read()
+        except Exception as e:
+            return f"读取失败：文件打不开（{e}）"
+    except Exception as e:
+        return f"读取失败：{e}"
+
+    if not content:
+        return "（这个文件是空的）"
+    return content[:max_chars]
+
+
+# ---------- 工具 3：查询天气 ----------
+
+def get_weather(city):
+    """查询天气工具：调用免费天气服务 wttr.in（不需要 API Key）。
+
+    参数：
+        city  城市名（来自模型输出的 Action Input），比如 "北京" 或 "Beijing"
+
+    返回：
+        一行天气描述，形如 "Beijing: ☀️ +20°C"。
+        出错时同样不抛异常，把错误说明当结果返回。
+    """
+    try:
+        # 城市名要先做 URL 编码，中文城市名（比如"北京"）才能被网站正确识别
+        city_encoded = urllib.parse.quote(city)
+        # User-Agent 写成 curl：wttr.in 看到浏览器 UA 会返回一整页 HTML 网页，
+        # 看到 curl 这种"命令行工具"的 UA，才返回我们想要的一行纯文本
+        resp = requests.get(
+            f"https://wttr.in/{city_encoded}?format=3",
+            headers={"User-Agent": "curl"},
+            timeout=10,
+        )
+        resp.raise_for_status()  # 状态码不是 200 就当请求失败处理
+        resp.encoding = "utf-8"  # 明确用 utf-8 解码，防止天气图标和中文乱码
+        return resp.text.strip()
+    except Exception as e:
+        return (
+            f"天气查询失败：{e}（可能是网络问题，或者城市名不认识，"
+            "可以试试改用英文/拼音城市名再查一次）"
+        )
