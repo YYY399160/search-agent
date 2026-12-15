@@ -65,8 +65,18 @@ FINISH_PROMPT = """【整理指令】资料搜集阶段结束，不要再输出 
 # 一、资料大纲
 用 Markdown 的多级标题和列表，把这个主题的知识框架有条理地整理出来。
 
-# 二、对比表格
-用 Markdown 表格，围绕这个主题选 3~5 个关键维度进行对比（例如不同方案/类型/工具之间的异同与优缺点）。
+# 二、表格
+用 Markdown 表格整理关键信息。先判断资料涉及几个对象，再选格式：
+1. 只涉及一个对象（比如只查了一个城市的天气、只读了一份文件）：
+   输出两列的单对象汇总表——第一列是"维度/项目"，第二列填这个对象对应的信息。
+   不要输出多列对比表，更不要留"其他城市/其他对象"之类的空列。
+2. 涉及两个及以上对象（比如多个城市、多种方案、多个工具）：
+   输出多列对比表——第一列是对比维度，其余每列对应一个对象。
+
+两种格式都必须严格遵守：
+- 表格里只填资料中真实出现的信息。资料里没有的维度，直接删掉那一行，
+  绝不填"此处填写""待补充""无详细信息""[需补充]"之类的占位文字。
+- 不要为了凑满行数或列数编造资料里没有的内容。
 
 要求：只依据工具返回的资料，条理清晰，直接输出 Markdown 内容。"""
 
@@ -109,7 +119,7 @@ def parse_action(text):
     return action, action_input
 
 
-def run_agent(topic, on_step=None):
+def run_agent(topic, on_step=None, history=None):
     """针对一个主题运行完整的 ReAct 流程，返回最终整理好的 Markdown 报告。
 
     参数 on_step（可选）：一个"过程播报"函数。Agent 每走一步就调用它一次，
@@ -117,8 +127,13 @@ def run_agent(topic, on_step=None):
         kind 取值有 round（第几轮）/ thought（模型思考）/ tool（执行工具）/
         observation（工具结果）/ note（提示）。
 
-    - 不传（默认 None）：按老样子 print 到命令行，main.py 就是这种用法
-    - 传一个函数：过程交给这个函数处理，app.py 网页版用它把每一步画到网页上
+    参数 history（可选）：之前的对话记录，格式形如：
+        [{"role": "user", "content": "之前的问题"}, {"role": "assistant", "content": "之前的回答"}]
+        网页聊天模式下把最近几轮问答传进来，模型就能看懂"追问"（比如先问北京天气，
+        再问"那上海呢？"）。不传（默认 None）就当作全新任务。
+
+    - on_step 不传：按老样子 print 到命令行，main.py 就是这种用法
+    - on_step 传函数：过程交给它处理，app.py 网页版用它把每一步画到网页上
     这样 Agent 的核心逻辑只写一份，命令行和网页两种界面可以共用。
     """
 
@@ -138,8 +153,16 @@ def run_agent(topic, on_step=None):
         else:
             on_step(kind, text)
 
-    # 对话历史的起点：用户想研究的主题
-    messages = [{"role": "user", "content": f"我想深入研究这个主题：{topic}"}]
+    # 有历史记录 -> 是聊天里的追问，问题直接用原话；
+    # 没有历史 -> 全新研究任务，给话题套一层"研究"的说法（命令行 main.py 走这条路）
+    if history is None:
+        topic = f"我想深入研究这个主题：{topic}"
+
+    # 注意 list(history) 是复制一份：Agent 中途往 messages 里追加内容时，
+    # 不会改到调用方（app.py）存在 session_state 里的聊天记录
+    messages = list(history) if history else []
+    # 对话历史的起点 = 之前的聊天记录（如果有）+ 用户本次的新消息
+    messages.append({"role": "user", "content": topic})
 
     # ========== 第一阶段：ReAct 循环（最多 MAX_STEPS 轮） ==========
     for step in range(1, MAX_STEPS + 1):

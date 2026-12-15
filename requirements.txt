@@ -1,0 +1,10 @@
+# requirements.txt —— 本项目依赖的所有第三方库
+# 安装方式：在命令行里执行   pip install -r requirements.txt
+# 版本用 >= 写法：装到的版本不低于写下的版本就行
+
+anthropic>=2.20.0        # 调用大模型 API（用 Anthropic 风格接口访问智谱 glm-4-flash）
+ddgs>=9.16.0             # DuckDuckGo 搜索库（新名字，tools.py 搜索第 1 层优先用它）
+duckduckgo-search>=8.1.0 # 同一个库的旧名字（tools.py 里做了兼容；它和 ddgs 装任意一个即可）
+requests>=2.32.0         # 发 HTTP 请求（get_weather 查天气用）
+python-dotenv>=1.1.0     # 从 .env 文件读取 API 密钥等配置
+streamlit>=1.51.0        # 网页界面（app.py；st.status 组件需要 1.26 以上版本）
