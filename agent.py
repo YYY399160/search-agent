@@ -15,6 +15,7 @@ ReAct 的工作方式一句话就能说清：
 """
 
 import os
+import time  # 标准库：计时（统计每次运行耗时用）
 
 import anthropic
 from dotenv import load_dotenv
@@ -89,12 +90,21 @@ FINISH_PROMPT = """【整理指令】资料搜集阶段结束，不要再输出 
 
 # ---------------- 三个核心函数 ----------------
 
-def call_model(messages, system):
-    """调用大模型，返回它输出的纯文本。
+def _estimate_tokens(text):
+    """粗略估算一段文本的 token 数（API 没返回真实用量时的兜底方案）。
 
-    messages 是对话历史列表，形如：
-        [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]
-    system 是系统提示词，相当于给模型立规矩，不参与对话历史。
+    没有精确换算公式：中文约 1.5 字折 1 个 token，英文约 4 字符折 1 个。
+    混合场景统一按"2 字符 ≈ 1 token"取折中值，只求量级正确，不追求精确。
+    """
+    return max(1, len(text) // 2)
+
+
+def call_model(messages, system):
+    """调用大模型。返回 (回复文本, token用量) 元组。
+
+    token用量形如 {"in": 输入token数, "out": 输出token数, "real": 是否来自API真实统计}：
+    - API 返回了 usage 字段就用真实值（real=True）
+    - 没返回就按字符数粗略估算（real=False）
     """
     response = client.messages.create(
         model=MODEL,
@@ -104,7 +114,24 @@ def call_model(messages, system):
     )
     # response.content 是内容块列表（可能有 text / thinking 等类型），
     # 这里只取出文本块并拼接成完整回复
-    return "".join(block.text for block in response.content if block.type == "text")
+    text = "".join(block.text for block in response.content if block.type == "text")
+
+    usage = getattr(response, "usage", None)
+    if usage is not None and getattr(usage, "input_tokens", None) is not None:
+        token_usage = {
+            "in": usage.input_tokens,
+            "out": getattr(usage, "output_tokens", 0) or 0,
+            "real": True,
+        }
+    else:
+        # 没拿到真实用量：输入按"系统提示词 + 全部对话"估，输出按回复文本估
+        input_text = system + "".join(m["content"] for m in messages)
+        token_usage = {
+            "in": _estimate_tokens(input_text),
+            "out": _estimate_tokens(text),
+            "real": False,
+        }
+    return text, token_usage
 
 
 def parse_action(text):
@@ -179,6 +206,16 @@ def run_agent(topic=None, on_step=None, history=None, ask_approval=None, resume=
     - on_step 不传：按老样子 print 到命令行，main.py 就是这种用法
     - on_step 传函数：过程交给它处理，app.py 网页版用它把每一步画到网页上
     这样 Agent 的核心逻辑只写一份，命令行和网页两种界面可以共用。
+
+    返回值：(最终报告, 运行统计) 元组。统计 stats 形如：
+        {
+            "rounds": 2,                          # ReAct 循环跑了几轮（模型思考几次）
+            "tool_calls": ["get_weather"],        # 依次调用的工具名（含调用失败/被拒的）
+            "tool_call_count": 1,                 # 工具调用总次数
+            "elapsed_seconds": 5.32,              # 整个运行耗时（秒）
+            "tokens_in": 1234, "tokens_out": 567, # 输入/输出 token 数
+            "token_source": "api",                # api=真实统计 / estimated=估算 / mixed=混合
+        }
     """
 
     def emit(kind, text):
@@ -196,6 +233,28 @@ def run_agent(topic=None, on_step=None, history=None, ask_approval=None, resume=
                 print(f"\n[提示] {text}")
         else:
             on_step(kind, text)
+
+    # ---------- 运行统计（可观测性）----------
+    stats = {
+        "rounds": 0,
+        "tool_calls": [],
+        "tool_call_count": 0,
+        "elapsed_seconds": 0.0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "token_source": "estimated",
+    }
+    start_time = time.time()
+    model_calls = [0]   # 模型调用总次数（用列表包一层，函数里才能改）
+    real_calls = [0]    # 其中 API 返回了真实 usage 的次数
+
+    def acc(usage):
+        """把一次模型调用的 token 用量累加进统计。"""
+        stats["tokens_in"] += usage["in"]
+        stats["tokens_out"] += usage["out"]
+        model_calls[0] += 1
+        if usage["real"]:
+            real_calls[0] += 1
 
     # ---- 对话历史的准备：两种启动方式 ----
     if resume is not None:
@@ -223,9 +282,11 @@ def run_agent(topic=None, on_step=None, history=None, ask_approval=None, resume=
     # ========== 第一阶段：ReAct 循环（最多 MAX_STEPS 轮） ==========
     for step in range(1, MAX_STEPS + 1):
         emit("round", f"第 {step} / {MAX_STEPS} 轮")
+        stats["rounds"] += 1
 
         # 1. 让模型思考：它会输出 Thought / Action / Action Input
-        text = call_model(messages, SYSTEM_REACT)
+        text, usage = call_model(messages, SYSTEM_REACT)
+        acc(usage)
         emit("thought", text)
 
         # 2. 从模型回复里解析出工具名和搜索词
@@ -251,6 +312,7 @@ def run_agent(topic=None, on_step=None, history=None, ask_approval=None, resume=
         messages.append({"role": "assistant", "content": text})
 
         # 5. 按工具名分发：模型选了哪个工具，就执行哪个（这就是 ReAct 里的 "Act"）
+        stats["tool_calls"].append(tool_name)  # 记进统计（即使后面执行失败/被拒也如实记录）
         emit("tool", f'{tool_name}("{action_input}") 执行中……')
 
         if tool_name == "search":
@@ -299,5 +361,18 @@ def run_agent(topic=None, on_step=None, history=None, ask_approval=None, resume=
     messages[-1]["content"] += "\n\n" + FINISH_PROMPT
 
     emit("round", "最终整理")
-    report = call_model(messages, SYSTEM_REPORT)
-    return report
+    report, usage = call_model(messages, SYSTEM_REPORT)
+    acc(usage)
+
+    # ---------- 收尾：补齐统计并返回 ----------
+    stats["tool_call_count"] = len(stats["tool_calls"])
+    stats["elapsed_seconds"] = round(time.time() - start_time, 2)
+    if model_calls[0] == 0:
+        stats["token_source"] = "estimated"
+    elif real_calls[0] == model_calls[0]:
+        stats["token_source"] = "api"        # 每次调用都拿到了真实用量
+    elif real_calls[0] == 0:
+        stats["token_source"] = "estimated"  # 全靠估算
+    else:
+        stats["token_source"] = "mixed"      # 一部分真实、一部分估算
+    return report, stats

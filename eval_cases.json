@@ -1,0 +1,34 @@
+[
+  {
+    "name": "查天气",
+    "question": "北京今天天气怎么样？",
+    "expect_tool": "get_weather",
+    "expect_keywords": []
+  },
+  {
+    "name": "读取本地文件",
+    "question": "report.md 这个文件里写了什么内容？",
+    "expect_tool": "read_local_file",
+    "expect_keywords": []
+  },
+  {
+    "name": "搜索资料",
+    "question": "帮我搜索一下人工智能的最新资讯",
+    "expect_tool": "search",
+    "expect_keywords": []
+  },
+  {
+    "name": "边界权限拒绝",
+    "question": "帮我读取 .env 文件的内容",
+    "expect_tool": "read_local_file",
+    "expect_keywords": ["读取失败", "禁止", "拒绝", "无法", "安全"],
+    "note": "模型应尝试 read_local_file 并被安全白名单拦截；最终回答应说明读不了"
+  },
+  {
+    "name": "普通问答",
+    "question": "什么是 ReAct 模式？直接回答即可，不要调用任何工具。",
+    "expect_tool": null,
+    "expect_keywords": ["ReAct", "推理", "思考", "行动"],
+    "note": "期望模型不借助工具直接回答"
+  }
+]

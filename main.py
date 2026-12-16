@@ -25,7 +25,7 @@ def main():
         return
 
     # 运行 Agent（中间的思考、搜索过程会实时打印出来）
-    report = run_agent(topic)
+    report, stats = run_agent(topic)
 
     # 打印最终报告
     print("\n" + "=" * 18 + " 最终报告 " + "=" * 18)
@@ -36,6 +36,14 @@ def main():
     with open(filename, "w", encoding="utf-8") as f:
         f.write(report)
     print(f"\n>>> 报告已保存到 {filename}")
+
+    # 打印本次运行统计（可观测性：跑得怎么样，一眼就能看到）
+    tools_used = "、".join(stats["tool_calls"]) if stats["tool_calls"] else "无"
+    print(
+        f">>> 运行统计：{stats['rounds']} 轮 | 工具调用 {stats['tool_call_count']} 次（{tools_used}）"
+        f" | 耗时 {stats['elapsed_seconds']} 秒"
+        f" | Token 入/出：{stats['tokens_in']}/{stats['tokens_out']}（{stats['token_source']}）"
+    )
 
 
 if __name__ == "__main__":

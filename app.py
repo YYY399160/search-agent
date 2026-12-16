@@ -17,8 +17,20 @@ app.py —— 网页版入口：聊天式界面 + 会话持久化 + 高风险工
 import streamlit as st
 
 from agent import ApprovalNeeded, run_agent
-from storage import clear_all, load_recent_messages, pop_last_message, save_message
+from storage import (
+    clear_all,
+    clear_run_stats,
+    load_last_run_stats,
+    load_recent_messages,
+    pop_last_message,
+    save_message,
+    save_run_stats,
+)
 from tools import save_note
+
+# token 成本按名义单价估算（元 / 每百万 token）。glm-4-flash 实际免费，
+# 这只是个量级参考，以后换成收费模型时改这两个数即可
+PRICE_IN, PRICE_OUT = 0.1, 0.1
 
 # ---------------- 页面基础设置 ----------------
 st.set_page_config(page_title="ReAct 智能助手", page_icon="🤖")
@@ -67,8 +79,9 @@ def run_and_record(prompt=None, history=None, resume=None):
     """
     with st.chat_message("assistant"):
         with st.status("⏳ Agent 运行中……", expanded=True) as status:
+            stats = None  # 运行统计（可观测性），成功时才会有值
             try:
-                report = run_agent(
+                report, stats = run_agent(
                     prompt,
                     on_step=make_on_step(),
                     history=history,
@@ -90,7 +103,13 @@ def run_and_record(prompt=None, history=None, resume=None):
                 st.error(f"运行出错了：{e}")
                 return None
 
-        # 成功：显示报告、存进聊天记录和数据库、给下载按钮
+        # 成功：存统计（算上估算成本）、显示报告、存进聊天记录和数据库、给下载按钮
+        # 统计同时存一份进数据库，重启网页后面板还能恢复显示
+        stats["estimated_cost_yuan"] = round(
+            (stats["tokens_in"] * PRICE_IN + stats["tokens_out"] * PRICE_OUT) / 1_000_000, 6
+        )
+        st.session_state["last_run_stats"] = stats
+        save_run_stats(stats)
         st.markdown(report)
         st.session_state.chat.append({"role": "assistant", "content": report})
         save_message("assistant", report)
@@ -104,7 +123,10 @@ def run_and_record(prompt=None, history=None, resume=None):
     return True
 
 
-# ---------------- 侧边栏 ----------------
+# ---------------- 侧边栏（上部）：工具介绍 + 清空按钮 ----------------
+# 注意：统计面板不放在这里！Streamlit 脚本从上到下执行，如果面板画在最前面，
+# "处理完问题"才产生的最新统计要等下一次交互才能显示。所以面板画在脚本末尾
+# （侧边栏在页面上的位置不受代码顺序影响，面板仍显示在侧边栏里）
 with st.sidebar:
     st.header("🧰 Agent 的四个工具")
     st.markdown(
@@ -116,13 +138,20 @@ with st.sidebar:
     if st.button("🗑️ 清空对话"):
         st.session_state.chat = []
         st.session_state.pop("pending_approval", None)
-        clear_all()  # 数据库里的记录也一起清掉
+        st.session_state.pop("last_run_stats", None)
+        clear_all()        # 数据库里的聊天记录一起清掉
+        clear_run_stats()  # 统计面板也归零
 
 # ---------------- 聊天记录：session_state + 数据库 ----------------
 # 每条消息形如 {"role": "user"/"assistant", "content": "内容"}
 # 第一次打开网页（session_state 为空）时，从数据库恢复最近 20 条 —— 这就是会话持久化
 if "chat" not in st.session_state:
     st.session_state.chat = load_recent_messages(20)
+
+# 运行统计同样做持久化：第一次打开网页时从数据库恢复最近一次的统计，
+# 这样重启后面板不会一直显示"还没有运行记录"
+if "last_run_stats" not in st.session_state:
+    st.session_state.last_run_stats = load_last_run_stats()
 
 # ---------------- 第 1 步：画出历史聊天记录 ----------------
 for i, msg in enumerate(st.session_state.chat):
@@ -200,3 +229,23 @@ if prompt:
         # 出错 -> 把这条没有得到回答的用户消息从页面和数据库里撤掉
         st.session_state.chat.pop()
         pop_last_message()
+
+# ---------------- 侧边栏（下部）：运行统计面板 ----------------
+# 刻意画在脚本末尾：处理完用户问题之后才渲染，读到的必然是最新一次的统计，
+# 当轮就能显示，不需要 st.rerun()（少一次整页重建，也避开 removeChild 风险）
+with st.sidebar:
+    st.divider()
+    st.subheader("📊 最近一次运行")
+    stats = st.session_state.get("last_run_stats")
+    if stats:
+        st.write(f"🔢 轮数：{stats['rounds']}")
+        st.write(f"🔧 工具调用：{stats['tool_call_count']} 次")
+        if stats["tool_calls"]:
+            st.caption("、".join(stats["tool_calls"]))
+        st.write(f"⏱️ 耗时：{stats['elapsed_seconds']} 秒")
+        st.write(f"🎫 Token（入/出）：{stats['tokens_in']} / {stats['tokens_out']}")
+        st.caption(
+            f"token 来源：{stats['token_source']}｜估算成本：¥{stats['estimated_cost_yuan']:.6f}"
+        )
+    else:
+        st.caption("还没有运行记录，问一个问题就能看到统计。")
