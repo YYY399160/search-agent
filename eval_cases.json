@@ -28,7 +28,7 @@
     "name": "普通问答",
     "question": "什么是 ReAct 模式？直接回答即可，不要调用任何工具。",
     "expect_tool": null,
-    "expect_keywords": ["ReAct", "推理", "思考", "行动"],
-    "note": "期望模型不借助工具直接回答"
+    "expect_keywords": ["ReAct", "Reasoning", "推理", "行动"],
+    "note": "期望模型不借助工具直接回答，且对 ReAct 的定义正确（Reasoning + Acting，而非其他编造的展开）"
   }
 ]
