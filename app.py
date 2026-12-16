@@ -1,18 +1,21 @@
 """
-app.py —— 网页版入口：聊天式界面 + 会话持久化 + 高风险工具人工审批
+app.py —— 网页版入口：聊天式界面 + 会话持久化 + 人工审批 + 节点可视化
 
 运行方式：在命令行里执行
     streamlit run app.py
 然后浏览器会自动打开 http://localhost:8501
 
-这个版本比之前多了两件事：
+几个关键机制：
     1. 会话持久化：聊天记录通过 storage.py 存进本地数据库 chat_history.db，
-       关掉网页再打开，最近 20 条记录会自动恢复。
-    2. 人工审批：模型想写文件（save_note）时不直接执行，而是页面弹审批卡片，
-       用户点「批准执行」才真正写入，点「拒绝」就把拒绝结果告诉模型。
-       实现原理：审批函数抛出 ApprovalNeeded 异常让 Agent 流程暂停，
-       用户选择后，把审批结果当作 Observation 传回给 Agent 继续跑（resume 模式）。
+       关掉网页再打开，最近 20 条记录和最近一次运行统计都会自动恢复。
+    2. 人工审批：executor 调用 save_note 时不直接执行，而是抛出 ApprovalNeeded
+       异常（带整个编排状态快照）让流程暂停；用户点「批准/拒绝」后，
+       把审批结果当作 Observation 传回给 Agent 继续跑（resume 模式）。
+    3. 节点可视化：Agent 每进入一个节点（planner/executor/reviewer/report），
+       就通过 on_step("node", ...) 播报，页面实时显示当前在哪个节点。
 """
+
+import copy
 
 import streamlit as st
 
@@ -44,7 +47,10 @@ def make_on_step():
 
     def on_step(kind, text):
         counter[0] += 1
-        if kind == "round":
+        if kind == "node":
+            # 节点标记：显示当前到了 planner / executor / reviewer / report 哪个节点
+            st.markdown(f"🧭 **{text}**")
+        elif kind == "round":
             st.markdown(f"#### 📍 {text}")
         elif kind == "thought":
             with st.expander(f"🤔 第 {counter[0]} 步 · 模型思考", expanded=True):
@@ -60,13 +66,13 @@ def make_on_step():
     return on_step
 
 
-def web_approval(filename, content, messages):
+def web_approval(filename, content, messages, state):
     """网页版的审批函数：不真执行，而是抛出 ApprovalNeeded 异常让 Agent 暂停。
 
-    异常里带着恢复流程所需的全部信息（对话记录快照 + 待写入的文件名和内容），
-    app.py 会在别处接住它、展示审批卡片。
+    state 是当前的编排状态（剩余步骤、已收集信息、统计计数……），
+    深拷贝一份快照放进异常对象——审批结束后靠它恢复流程。
     """
-    raise ApprovalNeeded(messages=list(messages), filename=filename, content=content)
+    raise ApprovalNeeded(state=copy.deepcopy(state), filename=filename, content=content)
 
 
 def run_and_record(prompt=None, history=None, resume=None):
@@ -90,10 +96,10 @@ def run_and_record(prompt=None, history=None, resume=None):
                 )
                 status.update(label="✅ 运行完成", state="complete")
             except ApprovalNeeded as e:
-                # 模型想写文件 -> 存下待审批信息，流程暂停（页面稍后会显示审批卡片）
+                # executor 想写文件 -> 存下编排状态快照，流程暂停（页面稍后显示审批卡片）
                 status.update(label="🔐 暂停：等待人工审批", state="complete")
                 st.session_state.pending_approval = {
-                    "messages": e.messages,
+                    "state": e.state,
                     "filename": e.filename,
                     "content": e.content,
                 }
@@ -190,7 +196,7 @@ if pending:
         st.session_state.pop("pending_approval", None)  # 卡片消失
 
         if not run_and_record(resume={
-            "messages": pending["messages"],
+            "state": pending["state"],
             "observation": observation,
         }):
             # Agent 续跑时又发起了新的写入请求 -> 刷新页面显示新的审批卡片
