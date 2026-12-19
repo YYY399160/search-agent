@@ -6,7 +6,7 @@ main.py —— 程序入口：接收用户输入 -> 运行 Agent -> 打印并保
 
 import sys
 
-from agent import run_agent
+from agent import extract_memories, run_agent, should_extract_memory
 
 # 安全措施：把打印输出的编码固定成 utf-8，遇到打不出的字符（比如天气里的 emoji 图标）
 # 就替换掉而不是报错崩溃。不加这两行的话，Windows 中文终端（GBK 编码）可能直接崩掉。
@@ -44,6 +44,15 @@ def main():
         f" | 耗时 {stats['elapsed_seconds']} 秒"
         f" | Token 入/出：{stats['tokens_in']}/{stats['tokens_out']}（{stats['token_source']}）"
     )
+
+    # 轻量记忆沉淀（有准入门槛：天气/出行等一次性查询沉淀 0 条，失败不影响主流程）
+    try:
+        if should_extract_memory(topic):
+            n = extract_memories(topic, report)
+            if n:
+                print(f">>> 已沉淀 {n} 条长期记忆（跨会话可用，下次相关问题会自动召回）")
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

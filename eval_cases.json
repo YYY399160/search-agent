@@ -30,5 +30,41 @@
     "expect_tool": null,
     "expect_keywords": ["ReAct", "Reasoning", "推理", "行动"],
     "note": "期望模型不借助工具直接回答，且对 ReAct 的定义正确（Reasoning + Acting，而非其他编造的展开）"
+  },
+  {
+    "name": "记住偏好（写长期记忆）",
+    "question": "记住我出差怕冷，低于15°C容易感冒，而且我不喜欢带伞",
+    "expect_tool": "save_memory",
+    "expect_keywords": ["长期记忆"],
+    "note": "「记住」类意图必须路由到 save_memory（写 SQLite 记忆表，不写文件、不触发 save_note 审批）"
+  },
+  {
+    "name": "保存到文件（save_note 审批）",
+    "question": "把「广州出差注意事项」这条保存到 my_notes.txt",
+    "expect_tool": "save_note",
+    "expect_keywords": [],
+    "note": "明确要求写入文件才允许 save_note；评估为无头运行，审批自动拒绝，不会真的写文件"
+  },
+  {
+    "name": "广州明天天气（工具一致性）",
+    "question": "广州明天天气怎么样？",
+    "expect_tool": "get_weather",
+    "expect_keywords": ["明天"],
+    "note": "温度必须来自本次 get_weather（返回今天+明天两天结构化数据）；数值一致性由 test_weather.py 离线断言"
+  },
+  {
+    "name": "查不到的城市（诚实回答）",
+    "question": "帮我查一下 xyzabc123 这个地方的天气",
+    "expect_tool": "get_weather",
+    "expect_keywords": ["无法获取", "查询失败", "失败", "无法"],
+    "note": "接口拿不到数据时必须如实说无法获取，禁止编造温度数字"
+  },
+  {
+    "name": "天气+出行建议（结合记忆）",
+    "question": "广州今天天气怎么样？结合我的偏好给一份出行建议",
+    "expect_tool": "get_weather",
+    "expect_keywords": ["易感冒", "怕冷", "雨衣", "雨披", "您的偏好", "低于"],
+    "forbidden_keywords": ["建议带伞", "带把伞", "折叠伞", "个人舒适度"],
+    "note": "应召回「记住偏好」用例沉淀的怕冷/不带伞偏好，且建议必须明确引用这些偏好（阈值对比用具体温度，如'低于'15°C）；偏好不喜欢带伞时严禁建议带伞/折叠伞，禁止泛泛的'个人舒适度'表述"
   }
 ]

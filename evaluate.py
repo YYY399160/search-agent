@@ -6,9 +6,11 @@ evaluate.py —— 最小评估脚本：自动跑 eval_cases.json 里的测试�
     python evaluate.py --limit 2       # 只跑前 2 个用例（省时间；想快速冒烟测试时用）
     python evaluate.py --retries 2     # 网络失败时每个用例最多重试 2 次
 
-判定规则（每个用例两个字段）：
-    expect_tool     期望模型调用的工具名；填 null 表示期望"不调用任何工具、直接回答"
-    expect_keywords 期望最终回答里出现的关键词列表（命中任意一个即算过）
+判定规则（每个用例的字段）：
+    expect_tool        期望模型调用的工具名；填 null 表示期望"不调用任何工具、直接回答"
+    expect_keywords    期望最终回答里出现的关键词列表（命中任意一个即算过）
+    forbidden_keywords 回答里绝对不允许出现的表述（出现任意一个即判失败），
+                       用于守住偏好红线（如偏好"不喜欢带伞"时禁止"建议带伞"）
 
 计分方式：通过率 = 通过数 / 实际执行的用例数。"跳过"（重试用尽仍报错，
 通常是网络问题）不计入分母，避免网络抖动拉低真实水平。
@@ -19,6 +21,12 @@ import json
 import time
 
 from agent import run_agent
+
+
+def _headless_deny(filename, content, messages, state):
+    """评估脚本是无头运行（没有终端交互）：save_note 一律自动拒绝。
+    这样"保存到文件"类用例只验证意图路由是否正确，不会真的写文件。"""
+    return False
 
 
 def load_cases(path="eval_cases.json"):
@@ -45,6 +53,12 @@ def judge(case, report, stats):
     if keywords and not any(k in report for k in keywords):
         reasons.append(f"回答里没命中任何关键词：{keywords}")
 
+    # 检查 3：回答里是否出现了禁止的表述（红线词，出现任意一个即判失败）
+    forbidden = case.get("forbidden_keywords") or []
+    hits = [k for k in forbidden if k in report]
+    if hits:
+        reasons.append(f"回答里出现了禁止的表述：{hits}")
+
     return not reasons, reasons
 
 
@@ -56,7 +70,7 @@ def run_one_case(case, retries):
     last_error = None
     for attempt in range(retries + 1):  # 第一次 + 指定的重试次数
         try:
-            report, stats = run_agent(case["question"])
+            report, stats = run_agent(case["question"], ask_approval=_headless_deny)
             ok, reasons = judge(case, report, stats)
             return ("passed" if ok else "failed"), report, stats, reasons
         except Exception as e:
